@@ -104,7 +104,7 @@ EXTRACT_JS = r"""
     // Text of a node the way a person reads it: skips hidden and sr-only
     // duplicates, and puts a space between block-level children so adjacent
     // blocks never fuse into one word.
-    function textOf(node, includeSr, skip) {
+    function textOf(node, includeSr, skip, joined) {
         if (node.nodeType === 3) return node.nodeValue;
         if (node.nodeType !== 1 || node === skip) return '';
         if (SKIP_TAGS.has(node.tagName.toUpperCase())) return '';
@@ -113,10 +113,15 @@ EXTRACT_JS = r"""
         const tag = node.tagName.toUpperCase();
         if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return '';
         if (tag === 'IMG') return node.getAttribute('alt') || '';
+        const cs = getComputedStyle(node);
+        // children of a gapless flex row sit edge to edge, like inline text
+        const flexRow = cs.display.endsWith('flex') && !cs.flexDirection.startsWith('column')
+            && !(parseFloat(cs.columnGap) > 0);
         let out = '';
-        node.childNodes.forEach(c => { out += textOf(c, includeSr, skip); });
-        const d = getComputedStyle(node).display;
-        return (d === 'inline' || d === 'contents') ? out : ' ' + out + ' ';
+        node.childNodes.forEach(c => { out += textOf(c, includeSr, skip, flexRow); });
+        const d = cs.display;
+        // inline-level boxes (inline, inline-block, ...) flow into their neighbours
+        return (joined || d.startsWith('inline') || d === 'contents') ? out : ' ' + out + ' ';
     }
 
     function readText(el, skip) {
