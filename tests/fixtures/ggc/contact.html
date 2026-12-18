@@ -1,0 +1,37 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Send a pre-alert</title><style>
+.visually-hidden{position:absolute!important;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.brand__text{display:grid}.cta-short{display:none}.masthead__cta{display:flex}.cta-long{display:block}
+.hp{position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden}
+</style></head><body>
+<header class="masthead"><div class="wrap">
+<a class="brand" href="index.html"><svg class="brand__mark" viewBox="0 0 32 32" aria-hidden="true"><path d="M3 27h9"/></svg><span class="brand__text"><span class="brand__name">Global Gate Customs</span><span class="brand__sub">Registered customs broker · Jakarta</span></span></a>
+<nav class="nav" aria-label="Main"><ul>
+<li><a href="services.html">Services</a></li><li><a href="estimator.html">Duty estimator</a></li><li><a href="about.html">About</a></li>
+</ul></nav>
+<a class="button masthead__cta" href="contact.html"><span class="cta-long">Send a p</span><span class="cta-short">P</span>re-alert</a>
+</div></header>
+<main>
+<h1>Send a pre-alert</h1>
+<form class="form" action="/api/enquiry" method="post" onsubmit="document.title='SUBMITTED';return false">
+  <div class="field"><label for="name">Your name</label><input id="name" name="name" type="text" required maxlength="100"></div>
+  <div class="field"><label for="company">Company</label><input id="company" name="company" type="text"></div>
+  <div class="field"><label for="email">Email</label><input id="email" name="email" type="email" required></div>
+  <fieldset><legend>Shipment mode</legend>
+    <label><input type="radio" name="mode" value="sea"> Sea freight</label>
+    <label><input type="radio" name="mode" value="air"> Air cargo</label>
+  </fieldset>
+  <label for="service">What do you need?</label>
+  <select id="service" name="service" required>
+    <option>Sea FCL – Tanjung Priok</option>
+    <option>Sea LCL – Tanjung Priok</option>
+    <option>Pre-arrival document check</option>
+    <option>Other</option>
+  </select>
+  <label for="message">Shipment details</label>
+  <textarea id="message" name="message" required minlength="10" placeholder="Origin port, goods"></textarea>
+  <div class="hp" aria-hidden="true"><label for="website">Leave this empty</label><input id="website" name="website" type="text" tabindex="-1" autocomplete="off"></div>
+  <div class="actions"><button class="button" type="submit">Send</button></div>
+</form>
+<input id="outside" name="outsideNote" type="text" form="late-form" aria-label="Note linked by form attribute">
+<form id="late-form" action="/x"></form>
+</main></body></html>
