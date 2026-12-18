@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlparse
 
 from .extract import extract_from_page, PageExtraction, InteractiveElement, FormField
-from .analyze import analyze_without_llm, analyze_with_llm
+from .analyze import analyze_without_llm, analyze_with_llm, unique_tool_name, _page_slug
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +113,7 @@ async def crawl_site(
 
     result = CrawlResult(start_url=start_url)
     merged: dict[tuple, dict] = {}
+    used_names: set[str] = set()
     seen_pages: set[str] = set()
     # BFS queue of (url, depth)
     queue: list[tuple[str, int]] = [(_normalize(start_url), 0)]
@@ -162,6 +163,10 @@ async def crawl_site(
                     if sig in merged:
                         continue
                     tool = dict(tool)
+                    # Names must be unique across the whole crawl: a different
+                    # tool that reuses a name gets a readable suffix (page slug).
+                    tool["name"] = unique_tool_name(
+                        tool.get("name", ""), used_names, hints=[_page_slug(url)])
                     tool["_source_url"] = url
                     merged[sig] = tool
 

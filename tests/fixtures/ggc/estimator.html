@@ -1,0 +1,37 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Duty and tax estimator</title><style>
+.visually-hidden{position:absolute!important;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.brand__text{display:grid}.cta-short{display:none}
+.hp{position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden}
+</style></head><body>
+<header class="masthead"><div class="wrap">
+<a class="brand" href="index.html"><svg class="brand__mark" viewBox="0 0 32 32" aria-hidden="true"><path d="M3 27h9"/></svg><span class="brand__text"><span class="brand__name">Global Gate Customs</span><span class="brand__sub">Registered customs broker · Jakarta</span></span></a>
+<nav class="nav" aria-label="Main"><ul>
+<li><a href="services.html">Services</a></li><li><a href="estimator.html">Duty estimator</a></li><li><a href="about.html">About</a></li>
+</ul></nav>
+<a class="button masthead__cta" href="contact.html"><span class="cta-long">Send a p</span><span class="cta-short">P</span>re-alert</a>
+</div></header>
+<main>
+<h1>Duty and tax estimator</h1>
+<form id="estimator" class="estimator" novalidate>
+ <fieldset><legend>Shipment</legend>
+  <div><label for="cif">CIF value</label><input id="cif" name="cif" type="number" step="any" value="10000" required></div>
+  <div><label for="currency">Currency</label><select id="currency" name="currency"><option>USD</option><option>EUR</option></select></div>
+  <div><label for="rate">Tax exchange rate (rupiah per 1 <span data-currency>USD</span>)</label><input id="rate" name="rate" type="number" step="any" value="17946" required></div>
+  <div><label for="duty">Import duty rate (%)</label><input id="duty" name="duty" type="number" step="any" value="10" required></div>
+  <div><label for="pph22">PPh 22 (income-tax prepayment)</label>
+   <select id="pph22" name="pph22"><option value="2.5">2.5%: importer holds an API (most goods)</option><option value="7.5">7.5%: importer without an API</option><option value="0.5">0.5%: goods in Annex C</option></select></div>
+ </fieldset>
+ <table class="particulars"><caption>Estimate</caption><tbody>
+  <tr><th scope="row">Customs value (CIF in rupiah)</th><td data-out="cifIdr">—</td></tr>
+  <tr><th scope="row">Import duty</th><td data-out="duty">—</td></tr>
+  <tr><th scope="row">Total levies</th><td data-out="total">—</td></tr>
+ </tbody></table>
+</form>
+<script>
+const f=document.getElementById('estimator');
+function fmt(n){return 'Rp '+Math.round(n).toLocaleString('en-US')}
+function calc(){const c=+f.cif.value*+f.rate.value,d=c*(+f.duty.value/100),iv=c+d,vat=0.12*(11/12)*iv,p=iv*(+f.pph22.value/100);
+ document.querySelector('[data-out=cifIdr]').textContent=fmt(c);document.querySelector('[data-out=duty]').textContent=fmt(d);document.querySelector('[data-out=total]').textContent=fmt(d+vat+p)}
+f.addEventListener('input',calc);f.addEventListener('change',calc);calc();
+</script>
+</main></body></html>

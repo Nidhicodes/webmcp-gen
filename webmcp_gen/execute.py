@@ -78,12 +78,34 @@ _RESULT_EXTRACT_JS = r"""
         items.push({ title, url: href, snippet });
     });
 
+    // Label/value pairs (result tables, definition lists, <output>): what a
+    // live calculator shows after the fields are filled.
+    const data = {};
+    root.querySelectorAll('tr').forEach(tr => {
+        const th = tr.querySelector('th'), td = tr.querySelector('td');
+        if (!th || !td) return;
+        const k = clean(th.innerText), v = clean(td.innerText);
+        if (k && v && !(k in data)) data[k] = v;
+    });
+    root.querySelectorAll('dl').forEach(dl => {
+        dl.querySelectorAll('dt').forEach(dt => {
+            const dd = dt.nextElementSibling;
+            const k = clean(dt.innerText);
+            if (dd && dd.tagName === 'DD' && k && !(k in data)) data[k] = clean(dd.innerText);
+        });
+    });
+    root.querySelectorAll('output').forEach(o => {
+        const k = clean((o.labels && o.labels[0] && o.labels[0].innerText) || o.id || 'output');
+        const v = clean(o.innerText);
+        if (v && !(k in data)) data[k] = v;
+    });
+
     const clone = root.cloneNode(true);
     clone.querySelectorAll('nav, header, footer, script, style, [role="navigation"]')
         .forEach(el => el.remove());
     const text = clone.innerText.substring(0, 8000);
 
-    return { items: items.slice(0, 25), text };
+    return { items: items.slice(0, 25), text, data };
 }
 """
 
@@ -106,9 +128,10 @@ class ToolResult:
     url: str = ""                   # URL after execution
     page_title: str = ""
     blocked: bool = False           # True if a CAPTCHA / bot-wall was detected
+    data: dict = field(default_factory=dict)  # label -> value pairs (result tables etc.)
 
     def to_dict(self) -> dict:
-        return {
+        d = {
             "success": self.success,
             "blocked": self.blocked,
             "url": self.url,
@@ -117,9 +140,12 @@ class ToolResult:
                 {"title": i.title, "url": i.url, "snippet": i.snippet}
                 for i in self.items
             ],
-            "text": self.text if not self.items else "",
+            "text": self.text if not (self.items or self.data) else "",
             "error": self.error,
         }
+        if self.data:
+            d["data"] = self.data
+        return d
 
 
 @dataclass
@@ -315,16 +341,21 @@ class WebExecutor:
                     await input_el.scroll_into_view_if_needed()
                     await input_el.fill(str(value))
                     filled_count = 1
+                    errors = []
             except Exception as e:
                 errors.append(f"fallback fill: {e}")
 
-        if filled_count == 0:
+        if filled_count == 0 or errors:
+            # Never submit a half-filled form: report what failed instead.
+            what = "Could not fill any fields" if filled_count == 0 else "Form NOT submitted: some fields could not be filled"
             return ToolResult(
                 success=False,
-                error=f"Could not fill any fields. {'; '.join(errors)}",
+                error=f"{what}. {'; '.join(errors)}",
                 url=page.url,
             )
 
+        # Live widgets (no submit button) recompute on input events
+        await page.wait_for_timeout(300)
         await self._submit(tool.submit_selector)
         await self._wait_stable()
         return await self._extract_result()
@@ -393,33 +424,24 @@ class WebExecutor:
         return ToolResult(success=False, error=f"Cannot navigate to '{target}'", url=page.url)
 
     async def _fill_field(self, selector: str, value: Any, field_type: str):
-        """Fill a single field by selector, with scroll + visibility handling."""
+        """Fill a field by selector: text, select, single checkbox, or a
+        radio/checkbox group (selector matches every input of the group)."""
         page = self._page
-        el = await page.query_selector(selector)
-        if not el:
+        els = await page.query_selector_all(selector)
+        if not els:
             raise ValueError(f"element not found: {selector}")
-
-        await el.scroll_into_view_if_needed(timeout=3000)
+        el = els[0]
 
         tag = await el.evaluate("el => el.tagName.toLowerCase()")
         input_type = (await el.evaluate("el => el.type || ''")) or ""
 
+        if input_type in ("checkbox", "radio"):
+            await self._fill_choice(els, value, input_type)
+            return
+
+        await el.scroll_into_view_if_needed(timeout=3000)
         if tag == "select":
-            try:
-                await page.select_option(selector, label=str(value), timeout=4000)
-            except Exception:
-                try:
-                    await page.select_option(selector, value=str(value), timeout=4000)
-                except Exception:
-                    # Last resort: select by partial label match against options
-                    await page.select_option(selector, index=1, timeout=4000)
-        elif input_type == "checkbox":
-            if value:
-                await el.check()
-            else:
-                await el.uncheck()
-        elif input_type == "radio":
-            await page.check(f"{selector}[value='{value}']")
+            await self._select_option(el, value)
         elif input_type == "file":
             await el.set_input_files(str(value))
         else:
@@ -429,6 +451,89 @@ class WebExecutor:
             except Exception:
                 pass
             await el.type(str(value), delay=10)
+
+    @staticmethod
+    def _norm(v: Any) -> str:
+        return " ".join(str(v).split()).casefold()
+
+    async def _select_option(self, el, value: Any):
+        """Pick a <select> option by visible label, then value; never guess."""
+        want = self._norm(value)
+        opts = await el.evaluate(
+            "el => Array.from(el.options).map(o => ({value: o.value, label: o.textContent, disabled: o.disabled}))"
+        )
+        for key in ("label", "value"):
+            for i, o in enumerate(opts):
+                if not o["disabled"] and self._norm(o[key]) == want:
+                    await el.select_option(index=i, timeout=4000)
+                    return
+        for i, o in enumerate(opts):   # unambiguous prefix, e.g. "2.5%" for "2.5%: importer holds..."
+            if not o["disabled"] and self._norm(o["label"]).startswith(want) and want:
+                if sum(self._norm(x["label"]).startswith(want) for x in opts) == 1:
+                    await el.select_option(index=i, timeout=4000)
+                    return
+        raise ValueError(
+            f"no option matches {value!r}; options: "
+            f"{[o['label'].strip() for o in opts if not o['disabled']]}")
+
+    async def _fill_choice(self, els: list, value: Any, kind: str):
+        """Set a checkbox/radio group from a value (str), list of values, or bool."""
+        info = []
+        for e in els:
+            info.append(await e.evaluate(
+                """el => ({value: el.getAttribute('value') ?? '',
+                           label: (el.labels && el.labels[0] ? el.labels[0].innerText : '') ||
+                                  (el.closest('label') ? el.closest('label').innerText : ''),
+                           checked: el.checked})"""))
+
+        async def set_checked(e, want: bool):
+            if (await e.evaluate("el => el.checked")) == want:
+                return
+            try:
+                await e.scroll_into_view_if_needed(timeout=3000)
+                await (e.check(timeout=3000) if want else e.uncheck(timeout=3000))
+            except Exception:
+                # custom-styled control: click its label instead
+                await e.evaluate("el => (el.labels && el.labels[0] || el).click()")
+            if (await e.evaluate("el => el.checked")) != want:
+                raise ValueError("could not change the checked state")
+
+        # Single checkbox: boolean
+        if kind == "checkbox" and len(els) == 1 and (
+                isinstance(value, bool) or self._norm(value) in ("true", "false", "yes", "no", "1", "0", "on", "off")):
+            truthy = value if isinstance(value, bool) else self._norm(value) in ("true", "yes", "1", "on")
+            await set_checked(els[0], truthy)
+            return
+
+        wanted = value if isinstance(value, (list, tuple, set)) else [value]
+        wanted = [self._norm(w) for w in wanted if w is not None and w != ""]
+        matched: set[int] = set()
+        for w in wanted:
+            hit = None
+            for key in ("value", "label"):
+                for i, d in enumerate(info):
+                    if self._norm(d[key]) == w:
+                        hit = i
+                        break
+                if hit is not None:
+                    break
+            if hit is None:   # unambiguous label prefix
+                cands = [i for i, d in enumerate(info) if w and self._norm(d["label"]).startswith(w)]
+                if len(cands) == 1:
+                    hit = cands[0]
+            if hit is None:
+                raise ValueError(
+                    f"no option matches {w!r}; options: "
+                    f"{[d['value'] or d['label'].strip() for d in info]}")
+            matched.add(hit)
+        if kind == "radio" and len(matched) > 1:
+            raise ValueError("a radio group accepts a single value")
+        for i, e in enumerate(els):
+            if kind == "radio":
+                if i in matched:
+                    await set_checked(e, True)
+            else:
+                await set_checked(e, i in matched)
 
     async def _resilient_click(self, selector: str, attempts: int = 2) -> bool:
         """Click with scroll-into-view and a retry. Returns True on success."""
@@ -541,6 +646,7 @@ class WebExecutor:
                     success=True,
                     items=items,
                     text=data.get("text", "").strip(),
+                    data=data.get("data", {}),
                     url=page.url,
                     page_title=await page.title(),
                 )

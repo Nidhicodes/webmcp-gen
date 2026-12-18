@@ -26,10 +26,12 @@ class FormField:
     label: str = ""# associated <label> text
     placeholder: str = ""# placeholder text
     required: bool = False
-    options: list[str] = field(default_factory=list)  # for <select>
+    options: list[str] = field(default_factory=list)  # <select> labels, or radio/checkbox group values
     aria_label: str = ""
     value: str = ""# current/default value
     selector: str = ""# stable CSS selector to target this field
+    option_labels: list[str] = field(default_factory=list)  # radio/checkbox groups: visible label per option
+    multiple: bool = False          # checkbox group (several values may be chosen)
 
 
 @dataclass
@@ -44,6 +46,10 @@ class InteractiveElement:
     context: str = ""# surrounding text for context
     aria_label: str = ""
     element_index: int = -1         # index in the extraction for stable reference
+    heading: str = ""# nearest heading / legend for a form
+    form_id: str = ""# id attribute of the form
+    form_name: str = ""# name attribute of the form
+    has_submit: bool = True         # False for forms without a submit button (live widgets)
 
 
 @dataclass
@@ -77,15 +83,80 @@ class PageExtraction:
 # These are injected into the page to extract interactive elements.
 # They handle Shadow DOM by recursively traversing shadowRoots.
 
-EXTRACT_JS = """
+EXTRACT_JS = r"""
 () => {
+    const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG']);
+    const SR_ONLY = /(^|[\s_-])(visually-?hidden|sr-only|screen-reader-text|sronly)($|[\s_-])/i;
+    const HONEYPOT = /(^|[\s_-])(hp|honeypot|honey-pot|hpot)($|[\s_-])/i;
+    const NON_FIELD_TYPES = new Set(['submit', 'button', 'reset', 'image']);
+
+    function norm(s) { return (s || '').replace(/\s+/g, ' ').trim(); }
+
+    function classOf(el) { return (el.getAttribute && el.getAttribute('class')) || ''; }
+
+    // Not rendered / hidden from assistive tech (display:none variants, aria-hidden)
+    function isHiddenNode(el) {
+        if (el.getAttribute('aria-hidden') === 'true' || el.hidden) return true;
+        const cs = getComputedStyle(el);
+        return cs.display === 'none' || cs.visibility === 'hidden';
+    }
+
+    // Text of a node the way a person reads it: skips hidden and sr-only
+    // duplicates, and puts a space between block-level children so adjacent
+    // blocks never fuse into one word.
+    function textOf(node, includeSr, skip) {
+        if (node.nodeType === 3) return node.nodeValue;
+        if (node.nodeType !== 1 || node === skip) return '';
+        if (SKIP_TAGS.has(node.tagName.toUpperCase())) return '';
+        if (isHiddenNode(node)) return '';
+        if (!includeSr && SR_ONLY.test(classOf(node))) return '';
+        const tag = node.tagName.toUpperCase();
+        if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return '';
+        if (tag === 'IMG') return node.getAttribute('alt') || '';
+        let out = '';
+        node.childNodes.forEach(c => { out += textOf(c, includeSr, skip); });
+        const d = getComputedStyle(node).display;
+        return (d === 'inline' || d === 'contents') ? out : ' ' + out + ' ';
+    }
+
+    function readText(el, skip) {
+        return norm(textOf(el, false, skip)) || norm(textOf(el, true, skip));
+    }
+
+    function idsText(ids) {
+        return norm((ids || '').split(/\s+/).map(id => {
+            const t = id ? document.getElementById(id) : null;
+            return t ? readText(t) : '';
+        }).join(' '));
+    }
+
+    // Accessible name: aria-label > aria-labelledby > rendered text > title
+    function accessibleName(el) {
+        return norm(el.getAttribute('aria-label'))
+            || idsText(el.getAttribute('aria-labelledby'))
+            || readText(el)
+            || norm(el.getAttribute('title'));
+    }
+
+    // Cut at a word boundary, never mid-word
+    function clip(s, max) {
+        if (s.length <= max) return s;
+        const cut = s.slice(0, max);
+        const sp = cut.lastIndexOf(' ');
+        return (sp > max * 0.5 ? cut.slice(0, sp) : cut).replace(/[\s,;:.\-·]+$/, '') + '…';
+    }
+
+    function attrQuote(v) { return String(v).replace(/(["\\])/g, '\\$1'); }
+
     // Helper: build a stable selector for an element
-    function stableSelector(el) {
+    function stableSelector(el, scope) {
         if (el.id) return '#' + CSS.escape(el.id);
-        if (el.getAttribute('data-testid')) return `[data-testid="${el.getAttribute('data-testid')}"]`;
-        if (el.name && el.tagName === 'INPUT') return `${el.tagName.toLowerCase()}[name="${CSS.escape(el.name)}"]`;
-        if (el.name && el.tagName === 'SELECT') return `select[name="${CSS.escape(el.name)}"]`;
-        if (el.name && el.tagName === 'TEXTAREA') return `textarea[name="${CSS.escape(el.name)}"]`;
+        if (el.getAttribute('data-testid')) return `[data-testid="${attrQuote(el.getAttribute('data-testid'))}"]`;
+        const tag = el.tagName.toLowerCase();
+        if (el.getAttribute('name') && (tag === 'input' || tag === 'select' || tag === 'textarea')) {
+            const own = `${tag}[name="${attrQuote(el.getAttribute('name'))}"]`;
+            return scope ? `${scope} ${own}` : own;
+        }
 
         // Build a path-based selector
         const parts = [];
@@ -111,49 +182,14 @@ EXTRACT_JS = """
         return parts.join('> ');
     }
 
-    // Helper: get visible text, limited length
-    function visibleText(el, maxLen = 60) {
-        const text = (el.textContent || '').trim().replace(/\\s+/g, ' ');
-        return text.substring(0, maxLen);
-    }
-
-    // Helper: get label for a form field
-    function getLabel(el) {
-        // Explicit label via `for` attribute
-        if (el.id) {
-            const label = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-            if (label) return label.textContent.trim();
-        }
-        // Wrapping label
-        const parentLabel = el.closest('label');
-        if (parentLabel) {
-            const labelText = parentLabel.textContent.trim().replace(el.value || '', '').trim();
-            if (labelText) return labelText;
-        }
-        // labels property
-        if (el.labels && el.labels.length > 0) {
-            return el.labels[0].textContent.trim();
-        }
-        // aria-label
-        if (el.getAttribute('aria-label')) return el.getAttribute('aria-label');
-        // aria-labelledby
-        const labelledBy = el.getAttribute('aria-labelledby');
-        if (labelledBy) {
-            const labelEl = document.getElementById(labelledBy);
-            if (labelEl) return labelEl.textContent.trim();
-        }
-        return '';
-    }
-
-    // Helper: get context heading near an element
+    // Helper: get context heading near an element (legacy, coarse)
     function getContext(el) {
-        // Walk up looking for section/article with a heading
         let current = el.parentElement;
         let depth = 0;
         while (current && depth < 6) {
             const heading = current.querySelector('h1, h2, h3, h4');
             if (heading) {
-                const text = heading.textContent.trim();
+                const text = norm(heading.textContent);
                 if (text.length <= 80) return text;
             }
             current = current.parentElement;
@@ -162,67 +198,255 @@ EXTRACT_JS = """
         return '';
     }
 
-    // Collect all elements, including inside shadow DOM
-    function collectAll(root, results) {
-        // Forms
-        root.querySelectorAll('form').forEach((form, fi) => {
-          try {
-            const fields = [];
-            form.querySelectorAll('input, select, textarea').forEach((el) => {
-                try {
-                const elType = el.getAttribute('type') || el.type || 'text';
-                const elName = el.getAttribute('name') || '';
-                if (elType === 'hidden' && !elName) return;
-                if (el.offsetParent === null && elType !== 'hidden') return; // not visible
+    // Closest heading for a form: inside it, else the last one before it, else a legend
+    function formHeading(root, form) {
+        const inner = form.querySelector('h1, h2, h3, h4, h5, h6');
+        if (inner) return readText(inner);
+        let best = null;
+        root.querySelectorAll('h1, h2, h3, h4, h5, h6').forEach(h => {
+            if (h.contains(form)) return;
+            if (h.compareDocumentPosition(form) & Node.DOCUMENT_POSITION_FOLLOWING) best = h;
+        });
+        if (best) return readText(best);
+        const lg = form.querySelector('legend');
+        return lg ? readText(lg) : '';
+    }
 
-                const options = [];
-                if (el.tagName === 'SELECT') {
-                    el.querySelectorAll('option').forEach(opt => {
-                        const ov = opt.getAttribute('value');
-                        if (ov && ov !== '') options.push((opt.textContent || '').trim());
+    // A field a user can actually reach: rendered, not a honeypot
+    function isUsable(el, container) {
+        if (el.getClientRects().length === 0) return false;
+        for (let n = el; n && n !== container && n.nodeType === 1; n = n.parentElement) {
+            if (n.getAttribute('aria-hidden') === 'true') return false;
+            if (HONEYPOT.test(classOf(n))) return false;
+        }
+        if (el.getAttribute('tabindex') === '-1') {
+            const r = el.getBoundingClientRect();
+            if (r.right < 0 || r.bottom < 0 || r.width <= 1 || r.height <= 1) return false;
+        }
+        return true;
+    }
+
+    // Label for a single field
+    function getLabel(el) {
+        if (el.labels && el.labels.length > 0) {
+            const t = readText(el.labels[0], el);
+            if (t) return t;
+        }
+        if (el.id) {
+            const label = document.querySelector(`label[for="${attrQuote(el.id)}"]`);
+            if (label) { const t = readText(label, el); if (t) return t; }
+        }
+        const parentLabel = el.closest('label');
+        if (parentLabel) {
+            const t = readText(parentLabel, el);
+            if (t) return t;
+        }
+        return norm(el.getAttribute('aria-label'))
+            || idsText(el.getAttribute('aria-labelledby'));
+    }
+
+    function commonAncestor(els) {
+        let a = els[0].parentElement;
+        while (a && !els.every(e => a.contains(e))) a = a.parentElement;
+        return a;
+    }
+
+    // Question/legend a radio or checkbox group answers
+    function groupLabel(inputs, boundary) {
+        const first = inputs[0];
+        const fs = first.closest('fieldset');
+        if (fs && fs.querySelector('legend')) return readText(fs.querySelector('legend'));
+        const grp = first.closest('[role="radiogroup"], [role="group"]');
+        if (grp) {
+            const n = norm(grp.getAttribute('aria-label')) || idsText(grp.getAttribute('aria-labelledby'));
+            if (n) return n;
+        }
+        let c = commonAncestor(inputs);
+        for (let i = 0; c && c !== boundary && i < 4; i++, c = c.parentElement) {
+            const n = norm(c.getAttribute('aria-label')) || idsText(c.getAttribute('aria-labelledby'));
+            if (n) return n;
+            const p = c.previousElementSibling;
+            if (p && p.matches('p, span, div, legend, label, strong, h1, h2, h3, h4, h5, h6')) {
+                const t = readText(p);
+                if (t) return clip(t, 160);
+            }
+        }
+        return '';
+    }
+
+    function optionOf(input) {
+        const label = getLabel(input);
+        const value = input.getAttribute('value');
+        return { value: value !== null && value !== '' ? value : label, label: label || value || '' };
+    }
+
+    // Turn a form's controls into fields. Radio/checkbox controls sharing a
+    // name collapse into ONE field that carries every option.
+    function buildFields(controls, scope, boundary) {
+        const fields = [];
+        const groups = new Map();
+        controls.forEach((el) => {
+            try {
+                const tag = el.tagName.toLowerCase();
+                if (!['input', 'select', 'textarea'].includes(tag)) return;
+                const elType = (el.getAttribute('type') || el.type || 'text').toLowerCase();
+                const elName = el.getAttribute('name') || '';
+                if (NON_FIELD_TYPES.has(elType)) return;
+                if (elType === 'hidden') {
+                    if (elName) fields.push({
+                        tag, type: 'hidden', name: elName, id: el.getAttribute('id') || '',
+                        label: '', placeholder: '', required: false, options: [], option_labels: [],
+                        multiple: false, aria_label: '', value: el.getAttribute('value') || '',
+                        selector: stableSelector(el, scope)
                     });
+                    return;
+                }
+                if (!isUsable(el, boundary)) return;
+
+                if ((elType === 'radio' || elType === 'checkbox') && elName) {
+                    const key = elType + ':' + elName;
+                    if (!groups.has(key)) {
+                        const g = { type: elType, name: elName, inputs: [], field: null };
+                        groups.set(key, g);
+                        fields.push(g);
+                    }
+                    groups.get(key).inputs.push(el);
+                    return;
                 }
 
+                const options = [];
+                if (tag === 'select') {
+                    el.querySelectorAll('option').forEach(opt => {
+                        if (opt.disabled) return;
+                        const label = norm(opt.textContent);
+                        const val = opt.hasAttribute('value') ? opt.getAttribute('value') : label;
+                        if (val === '' || !label) return;   // placeholder
+                        if (!options.includes(label)) options.push(label);
+                    });
+                }
                 fields.push({
-                    tag: el.tagName.toLowerCase(),
-                    type: typeof elType === 'string' ? elType : 'text',
-                    name: typeof elName === 'string' ? elName : '',
+                    tag,
+                    type: elType,
+                    name: elName,
                     id: el.getAttribute('id') || '',
                     label: getLabel(el),
                     placeholder: el.getAttribute('placeholder') || '',
                     required: el.hasAttribute('required') || el.getAttribute('aria-required') === 'true',
-                    options: options.slice(0, 20),
+                    options: options.slice(0, 40),
+                    option_labels: [],
+                    multiple: false,
                     aria_label: el.getAttribute('aria-label') || '',
-                    value: elType === 'hidden' ? (el.getAttribute('value') || '') : '',
-                    selector: stableSelector(el)
+                    value: '',
+                    selector: stableSelector(el, scope)
                 });
-                } catch (fieldErr) { /* skip malformed field */ }
-            });
+            } catch (fieldErr) { /* skip malformed field */ }
+        });
 
-            // Get submit button
-            const submit = form.querySelector('button[type="submit"], input[type="submit"], button:not([type])');
+        return fields.map((f) => {
+            if (!f.inputs) return f;
+            const opts = f.inputs.map(optionOf);
+            const nameSel = `input[name="${attrQuote(f.name)}"][type="${f.type}"]`;
+            return {
+                tag: 'input',
+                type: f.type,
+                name: f.name,
+                id: '',
+                label: f.inputs.length === 1 && f.type === 'checkbox'
+                    ? getLabel(f.inputs[0])
+                    : groupLabel(f.inputs, boundary),
+                placeholder: '',
+                required: f.inputs.some(i => i.hasAttribute('required')),
+                options: opts.map(o => o.value).slice(0, 40),
+                option_labels: opts.map(o => o.label).slice(0, 40),
+                multiple: f.type === 'checkbox' && f.inputs.length > 1,
+                aria_label: '',
+                value: '',
+                selector: scope ? `${scope} ${nameSel}` : nameSel
+            };
+        });
+    }
+
+    function submitOf(container) {
+        return container.querySelector(
+            'button[type="submit"], input[type="submit"], button:not([type])');
+    }
+
+    // Collect all elements, including inside shadow DOM
+    function collectAll(root, results) {
+        // Forms (controls come from form.elements, so fields outside the
+        // <form> subtree linked by form="id" are included)
+        const formEls = Array.from(root.querySelectorAll('form'));
+        formEls.forEach((form) => {
+          try {
+            const scope = stableSelector(form);
+            const controls = Array.from(form.elements || form.querySelectorAll('input, select, textarea'));
+            // Fields nested in the form but not reported by .elements (rare)
+            form.querySelectorAll('input, select, textarea').forEach(c => {
+                if (!controls.includes(c)) controls.push(c);
+            });
+            const fields = buildFields(controls, scope, form);
+
+            const submit = submitOf(form);
             const submitText = submit
-                ? ((submit.textContent || '').trim() || submit.getAttribute('value') || 'Submit')
-                : 'Submit';
+                ? (accessibleName(submit) || submit.getAttribute('value') || '')
+                : '';
 
             results.push({
                 kind: 'form',
-                text: String(submitText).substring(0, 60),
+                text: String(submitText || 'Submit').substring(0, 60),
+                has_submit: !!submit,
                 action: form.getAttribute('action') || '',
                 method: (form.getAttribute('method') || 'GET').toUpperCase(),
                 fields: fields,
-                selector: stableSelector(form),
+                selector: scope,
                 context: getContext(form),
-                aria_label: form.getAttribute('aria-label') || ''
+                heading: clip(formHeading(root, form), 100),
+                form_id: form.getAttribute('id') || '',
+                form_name: form.getAttribute('name') || '',
+                aria_label: norm(form.getAttribute('aria-label')) || idsText(form.getAttribute('aria-labelledby'))
             });
           } catch (formErr) { /* skip malformed form, keep extracting */ }
+        });
+
+        // Fields outside any <form>: group by nearest landmark/fieldset
+        const orphans = new Map();
+        root.querySelectorAll('input, select, textarea').forEach((el) => {
+            if (el.form || el.closest('form')) return;
+            const type = (el.getAttribute('type') || 'text').toLowerCase();
+            if (type === 'hidden' || NON_FIELD_TYPES.has(type)) return;
+            const holder = el.closest('[role="search"], fieldset, section, main') || document.body;
+            if (!orphans.has(holder)) orphans.set(holder, []);
+            orphans.get(holder).push(el);
+        });
+        orphans.forEach((controls, holder) => {
+          try {
+            const scope = holder === document.body ? '' : stableSelector(holder);
+            const fields = buildFields(controls, scope, holder);
+            if (!fields.length) return;
+            const btn = holder.querySelector('button:not([type]), button[type="submit"], input[type="submit"]');
+            const lg = holder.querySelector && holder.querySelector('legend');
+            results.push({
+                kind: 'form',
+                text: btn ? String(accessibleName(btn) || btn.getAttribute('value') || 'Submit').substring(0, 60) : 'Submit',
+                has_submit: !!btn,
+                action: '',
+                method: '',
+                fields: fields,
+                selector: scope || 'body',
+                context: getContext(holder),
+                heading: clip(lg ? readText(lg) : formHeading(root, holder), 100),
+                form_id: holder.getAttribute ? (holder.getAttribute('id') || '') : '',
+                form_name: '',
+                aria_label: holder.getAttribute ? (norm(holder.getAttribute('aria-label')) || idsText(holder.getAttribute('aria-labelledby'))) : ''
+            });
+          } catch (e) { /* skip */ }
         });
 
         // Standalone buttons (not in forms)
         root.querySelectorAll('button, [role="button"]').forEach((el) => {
             if (el.closest('form')) return;
-            if (el.offsetParent === null) return; // hidden
-            const text = visibleText(el);
+            if (el.getClientRects().length === 0) return; // hidden
+            const text = clip(accessibleName(el), 60);
             if (!text || text.length < 2) return;
 
             results.push({
@@ -237,8 +461,8 @@ EXTRACT_JS = """
 
         // Navigation links
         root.querySelectorAll('nav a, header a, [role="navigation"] a, [role="menubar"] a').forEach((el) => {
-            if (el.offsetParent === null) return;
-            const text = visibleText(el, 50);
+            if (el.getClientRects().length === 0) return;
+            const text = clip(accessibleName(el), 80);
             if (!text || text.length < 2) return;
             // Skip anchor-only links
             const href = el.getAttribute('href') || '';
@@ -313,6 +537,32 @@ WAIT_FOR_HYDRATION_JS = """
     }
 })
 """
+
+
+def _build_elements(raw_elements: list[dict]) -> list[InteractiveElement]:
+    """Turn the raw dicts returned by EXTRACT_JS into InteractiveElements."""
+    known = set(FormField.__dataclass_fields__)
+    elements = []
+    for i, raw in enumerate(raw_elements):
+        fields_raw = raw.get("fields") or []
+        fields = [FormField(**{k: v for k, v in f.items() if k in known})
+                  for f in fields_raw]
+        elements.append(InteractiveElement(
+            kind=raw.get("kind", "unknown"),
+            text=raw.get("text", ""),
+            action=raw.get("action", ""),
+            method=raw.get("method", ""),
+            fields=fields,
+            selector=raw.get("selector", ""),
+            context=raw.get("context", ""),
+            aria_label=raw.get("aria_label", ""),
+            element_index=i,
+            heading=raw.get("heading", ""),
+            form_id=raw.get("form_id", ""),
+            form_name=raw.get("form_name", ""),
+            has_submit=raw.get("has_submit", True),
+        ))
+    return elements
 
 
 async def extract_page(url: str, timeout: int = 30000,
@@ -401,23 +651,7 @@ async def extract_page(url: str, timeout: int = 30000,
         await browser.close()
 
     # Build structured extraction
-    elements = []
-    for i, raw in enumerate(raw_elements):
-        fields_raw = raw.pop("fields", [])
-        fields = [FormField(**f) for f in fields_raw] if fields_raw else []
-
-        el = InteractiveElement(
-            kind=raw.get("kind", "unknown"),
-            text=raw.get("text", ""),
-            action=raw.get("action", ""),
-            method=raw.get("method", ""),
-            fields=fields,
-            selector=raw.get("selector", ""),
-            context=raw.get("context", ""),
-            aria_label=raw.get("aria_label", ""),
-            element_index=i,
-        )
-        elements.append(el)
+    elements = _build_elements(raw_elements)
 
     # Deduplicate: remove elements with identical text + kind
     seen = set()
@@ -441,21 +675,6 @@ async def extract_from_page(page) -> PageExtraction:
     raw_elements = await page.evaluate(EXTRACT_JS)
     title = await page.title()
 
-    elements = []
-    for i, raw in enumerate(raw_elements):
-        fields_raw = raw.pop("fields", [])
-        fields = [FormField(**f) for f in fields_raw] if fields_raw else []
-        el = InteractiveElement(
-            kind=raw.get("kind", "unknown"),
-            text=raw.get("text", ""),
-            action=raw.get("action", ""),
-            method=raw.get("method", ""),
-            fields=fields,
-            selector=raw.get("selector", ""),
-            context=raw.get("context", ""),
-            aria_label=raw.get("aria_label", ""),
-            element_index=i,
-        )
-        elements.append(el)
+    elements = _build_elements(raw_elements)
 
     return PageExtraction(url=page.url, title=title, elements=elements)
